@@ -1,0 +1,651 @@
+// 千本桜 — performed by native Windows message boxes and the stock sounds in C:\Windows\Media.
+//
+// AUDIO  every note is a Windows sound, pitch-shifted and mixed in stereo:
+//   melody   Windows Ding (+ Windows Print complete doubling it in the choruses)
+//   harmony  Windows Hardware Fail          bass   Windows Critical Stop + Windows Default
+//   pad      Windows Notify System Generic (it is already a perfect fifth), side-chained to the kick
+//   kick     Critical Stop with a pitch drop  snare  Windows Recycle + Critical Stop
+//   hi-hat   Windows Navigation Start         crash  Windows Error + Windows Exclamation
+//   risers   Windows Error played backwards    end    tada
+// VISUALS  real MessageBox windows. Each lives on its own thread; a pool of them is created invisibly
+//   (layered, alpha 0, never activated) while the song renders and recycled for the whole show: a box
+//   is placed, retitled, given an icon (any icon, via STM_SETICON) and revealed exactly on its note.
+//   Where the music is sparse (the intro, the quiet breakdown) boxes are REALLY created on their notes
+//   instead, so the system's own open/close animations play.
+//   Boxes apply moves/alpha/icons themselves, on their own thread, when the show posts them a work
+//   message; the animation thread only decides what should happen. See Show.cs.in.
+// Esc stops the show at any time.
+//
+// Built with the C# compiler that ships with Windows (.NET Framework 4); see build.py.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Media;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+static class Native
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct MSGBOXPARAMS
+    {
+        public uint cbSize; public IntPtr hwndOwner; public IntPtr hInstance;
+        public string lpszText; public string lpszCaption; public uint dwStyle;
+        public IntPtr lpszIcon; public IntPtr dwContextHelpId; public IntPtr lpfnMsgBoxCallback; public uint dwLanguageId;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x, y; }
+    public delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+    public delegate void TimerProc(IntPtr h, uint msg, UIntPtr id, uint time);
+    public delegate IntPtr WndProc(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int MessageBoxIndirectW(ref MSGBOXPARAMS p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int MessageBoxW(IntPtr h, string text, string cap, uint type);
+    [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookEx(int id, HookProc fn, IntPtr mod, uint tid);
+    [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int c, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint b, ref RECT r, uint c);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
+    [DllImport("user32.dll")] public static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
+    [DllImport("user32.dll")] public static extern bool PostThreadMessage(uint tid, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetWindowText(IntPtr h, string s);
+    [DllImport("user32.dll")] public static extern UIntPtr SetTimer(IntPtr h, UIntPtr id, uint ms, TimerProc fn);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
+    [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] public static extern bool FlashWindow(IntPtr h, bool invert);
+    [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint p);
+    // icons / message text of a box (used from the box's own thread)
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetDlgItemText(IntPtr h, int id, string s);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryEx(string f, IntPtr h, uint fl);
+    [DllImport("user32.dll")] public static extern IntPtr LoadImage(IntPtr h, IntPtr name, uint type, int cx, int cy, uint fl);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr64(IntPtr h, int i, IntPtr v);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] static extern IntPtr SetWindowLong32(IntPtr h, int i, IntPtr v);
+    public static IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v) { return IntPtr.Size == 8 ? SetWindowLongPtr64(h, i, v) : SetWindowLong32(h, i, v); }
+    [DllImport("user32.dll")] public static extern IntPtr CallWindowProcW(IntPtr prev, IntPtr h, uint m, IntPtr w, IntPtr l);
+    // focus, native show/hide animations
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool AnimateWindow(IntPtr h, int ms, uint flags);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rc, IntPtr rgn, uint flags);
+
+    public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10;
+    public const uint WM_CLOSE = 0x10, WM_QUIT = 0x12, WM_HOTKEY = 0x312;
+}
+
+// One native message box living on its own thread.
+class Box
+{
+    public volatile IntPtr hwnd;
+    public volatile bool dead, closing;
+    public int W = 320, H = 160;
+    public double x, y, vx, vy, t0, a, b, c, tx, ty, sx, sy, lit = -99;
+    public int mode, scene, gx, gy;
+    public bool prot, shown;
+    public long z;
+    public string text, cap;
+    public uint style;
+    public int icon;
+    // pool bookkeeping for the show (Show.cs)
+    public bool inUse, textMod;
+    public double rel = -1, fadeDur, ph, hideT;
+    public volatile bool revealLogged;
+    public double revealedAt = -1e9;   // song time at which the box last went from invisible to visible (diagnostics)
+    public int ico = -1, pubX = int.MinValue, pubY;
+    IntPtr iconCur, iconReq;
+    string textReq;
+    int flashReq = -1, flashSent;
+    int alphaReq = -1, alphaWant = -1;
+    double alphaReqT;
+    public static double Latency = 0.01;   // running average of reveal request -> applied, seconds (all boxes)
+    // REAL boxes (not from the pool): the window is actually created on the note, so the system's own
+    // open animation plays. The thread is started early and waits; MessageBoxIndirectW is called at
+    // song time goAt (= note - measured creation latency - SHOWLAT).
+    public bool real;
+    public double goAt = -1e9, actAt = -1e9;
+    public static double CreateLat = 0.045, CreateDev = 0.01;   // creation latency: running mean / mean deviation  // running average of MessageBoxIndirectW -> HCBT_ACTIVATE, seconds
+    public const double SHOWLAT = 0.045;    // HCBT_ACTIVATE -> first frame of the open animation on screen
+    double goT;
+    // show-side flags: retire by rolling up to the title bar / take the focus when revealed / close instead of
+    // going back to the pool (after minimize, maximize, freezing, new button texts ...)
+    public bool roll, wantFocus, dispose;
+    // size (0 = the box's own size), focus, ShowWindow, freeze and button requests, applied on the box's own thread
+    volatile int wantW, wantH;
+    int actReq, showReq = -1, pressReq = -1;   // set and taken with Interlocked
+    int lastW, lastH;
+    string[] btnReq;
+    public volatile bool frozen;
+    double freezeUntil;
+    bool layered = true;
+    public int CW { get { int w = wantW; return w > 0 ? w : W; } }
+    public int CH { get { int h = wantH; return h > 0 ? h : H; } }
+    static readonly uint ownPid = (uint)Process.GetCurrentProcess().Id;
+    public const int SHOW_SLIDE = 100, SHOW_FREEZE = 200;   // special show commands: AnimateWindow slide-in; stop pumping messages
+    int lastX = int.MinValue, lastY = int.MinValue, alpha = -1;
+    volatile int wantX = int.MinValue, wantY, raiseReq;
+    string capReq;
+    Native.HookProc proc;
+    Native.WndProc sub;
+    IntPtr oldProc;
+    int pending;
+    const uint WM_BOXWORK = 0x8000 /*WM_APP*/ + 0x37;
+    IntPtr hook;
+
+    public void Start()
+    {
+        Thread th = new Thread(Run, 256 * 1024);
+        th.IsBackground = true;
+        th.Start();
+    }
+
+    void Run()
+    {
+        try
+        {
+            proc = Hook;
+            hook = Native.SetWindowsHookEx(5 /*WH_CBT*/, proc, IntPtr.Zero, Native.GetCurrentThreadId());
+            Native.MSGBOXPARAMS p = new Native.MSGBOXPARAMS();
+            p.cbSize = (uint)Marshal.SizeOf(typeof(Native.MSGBOXPARAMS));
+            p.lpszText = text;
+            p.lpszCaption = cap;
+            // MB_USERICON with a stock icon: same look as MB_ICONERROR etc., but silent,
+            // so the boxes don't play their own system sounds over the music.
+            p.dwStyle = style | 0x80 /*MB_USERICON*/ | 0x40000 /*MB_TOPMOST*/;
+            p.lpszIcon = new IntPtr(icon);
+            if (real)
+            {
+                while (!closing && App.SongTime() < goAt - 0.002) Thread.Sleep(1);
+                while (!closing && App.SongTime() < goAt) Thread.SpinWait(50);
+                goT = App.SongTime();
+            }
+            if (!closing) Native.MessageBoxIndirectW(ref p);
+        }
+        catch { }
+        dead = true;
+        GC.KeepAlive(proc);
+    }
+
+    IntPtr Hook(int code, IntPtr w, IntPtr l)
+    {
+        if (code == 5 /*HCBT_ACTIVATE*/ && hwnd == IntPtr.Zero)
+        {
+            Native.RECT r;
+            Native.GetWindowRect(w, out r);
+            W = r.R - r.L; H = r.B - r.T;
+            // invisible until its note (layered, alpha 0)
+            Native.SetWindowLong(w, -20, Native.GetWindowLong(w, -20) | 0x80000 /*WS_EX_LAYERED*/);
+            alpha = real || App.SongTime() >= t0 ? 255 : 0;
+            if (real)
+            {   // a real box is opaque from the start (layered at 255 still gets the open animation)
+                actAt = App.SongTime();
+                double cl = Math.Max(0.0, Math.Min(0.2, actAt - goT));
+                CreateDev = CreateDev * 0.8 + Math.Abs(cl - CreateLat) * 0.2;
+                CreateLat = CreateLat * 0.8 + Math.Min(cl, CreateLat + 0.08) * 0.2;
+                revealedAt = actAt + SHOWLAT;
+            }
+            Native.SetLayeredWindowAttributes(w, 0, (byte)alpha, 2 /*LWA_ALPHA*/);
+            int ix = (int)(x - W / 2), iy = (int)(y - H / 2);
+            Native.SetWindowPos(w, IntPtr.Zero, ix, iy, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            lastX = ix; lastY = iy; lastW = W; lastH = H;
+            // an icon requested before the window existed: set it now, and again in the first Work (the
+            // message box may still set its own icon after this point)
+            IntPtr ic0 = iconReq;
+            if (ic0 != IntPtr.Zero) Native.SendMessage(Native.GetDlgItem(w, 20), 0x0170 /*STM_SETICON*/, ic0, IntPtr.Zero);
+            // No timer: a timer per box (100+ boxes) floods the system and makes every window move slow.
+            // Instead the dialog is subclassed and the show posts it one WM_BOXWORK whenever it has
+            // something for it to do (coalesced: at most one in its queue, so WM_PAINT is never starved).
+            sub = BoxProc;
+            oldProc = Native.SetWindowLongPtr(w, -4 /*GWLP_WNDPROC*/, Marshal.GetFunctionPointerForDelegate(sub));
+            hwnd = w;
+            Wake();
+            Native.UnhookWindowsHookEx(hook);
+            if (closing) Native.PostMessage(w, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            return new IntPtr(1);   // don't activate: the boxes never steal the focus
+        }
+        return Native.CallNextHookEx(hook, code, w, l);
+    }
+
+    // The box moves itself on its own thread (moving it from another thread floods its queue
+    // and it never gets to repaint).
+    IntPtr BoxProc(IntPtr h, uint m, IntPtr w, IntPtr l)
+    {
+        if (m == WM_BOXWORK)
+        {
+            Interlocked.Exchange(ref pending, 0);
+            try { Work(h); } catch { }
+            return IntPtr.Zero;
+        }
+        return Native.CallWindowProcW(oldProc, h, m, w, l);
+    }
+
+    // PostMessage can block for a millisecond or more when the window manager is busy, so the
+    // posting is done by a helper thread and the animation thread never waits for it.
+    static readonly System.Collections.Concurrent.ConcurrentQueue<IntPtr> wakeQ = new System.Collections.Concurrent.ConcurrentQueue<IntPtr>();
+    static readonly AutoResetEvent wakeEv = new AutoResetEvent(false);
+    static Thread poster;
+    public static int WakeCount;
+    public static int[] OpCount = new int[7];   // diagnostics: raise, caption, icon, text, flash, move, alpha   // diagnostics: work messages posted so far
+    public static int WakeBacklog { get { return wakeQ.Count; } }
+
+    void Wake()
+    {
+        IntPtr h = hwnd;
+        if (h == IntPtr.Zero || dead || Interlocked.Exchange(ref pending, 1) != 0) return;
+        if (poster == null)
+        {
+            lock (wakeQ)
+                if (poster == null)
+                {
+                    // several posters: a PostMessage can block for a while when the window manager is busy
+                    for (int k = 0; k < 3; k++)
+                    {
+                        Thread pt = new Thread(delegate ()
+                        {
+                            while (true)
+                            {
+                                IntPtr w;
+                                while (wakeQ.TryDequeue(out w)) Native.PostMessage(w, WM_BOXWORK, IntPtr.Zero, IntPtr.Zero);
+                                wakeEv.WaitOne(5);
+                            }
+                        });
+                        pt.IsBackground = true;
+                        pt.Priority = ThreadPriority.AboveNormal;
+                        pt.Start();
+                        poster = pt;
+                    }
+                }
+        }
+        wakeQ.Enqueue(h);
+        Interlocked.Increment(ref WakeCount);
+        wakeEv.Set();
+    }
+
+    void Work(IntPtr h)
+    {
+        if (raiseReq != 0)
+        {
+            raiseReq = 0; Interlocked.Increment(ref OpCount[0]);
+            Native.SetWindowPos(h, new IntPtr(-1) /*HWND_TOPMOST*/, 0, 0, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOMOVE | Native.SWP_NOACTIVATE);
+        }
+        string c = Interlocked.Exchange(ref capReq, null);
+        if (c != null) { Native.SetWindowText(h, c); Interlocked.Increment(ref OpCount[1]); }
+        IntPtr ic = Interlocked.Exchange(ref iconReq, IntPtr.Zero);
+        if (ic != IntPtr.Zero) Interlocked.Increment(ref OpCount[2]);
+        if (ic != IntPtr.Zero) Native.SendMessage(Native.GetDlgItem(h, 20), 0x0170 /*STM_SETICON*/, ic, IntPtr.Zero);
+        string tx = Interlocked.Exchange(ref textReq, null);
+        if (tx != null) { Native.SetDlgItemText(h, 0xFFFF, tx); Interlocked.Increment(ref OpCount[3]); }
+        int fw = Interlocked.Exchange(ref flashReq, -1);
+        if (fw >= 0) { Native.FlashWindow(h, fw == 1); Interlocked.Increment(ref OpCount[4]); }   // TRUE: caption drawn in the other (active/inactive) state; FALSE: back
+        string[] bt = Interlocked.Exchange(ref btnReq, null);
+        if (bt != null)
+            for (int k = 0; k + 1 < bt.Length; k += 2)
+            {
+                IntPtr bh = Native.GetDlgItem(h, int.Parse(bt[k]));
+                if (bh != IntPtr.Zero) Native.SetWindowText(bh, bt[k + 1]);
+            }
+        int pr = Interlocked.Exchange(ref pressReq, -1);
+        if (pr >= 0)
+            foreach (int id in new int[] { 1, 6, 4, 2 })
+            {
+                IntPtr bh = Native.GetDlgItem(h, id);
+                if (bh != IntPtr.Zero) { Native.SendMessage(bh, 0x00F3 /*BM_SETSTATE*/, new IntPtr(pr), IntPtr.Zero); break; }
+            }
+        int ix = wantX, iy = wantY, ww = wantW, wh = wantH;
+        int tw = ww > 0 ? ww : W, th = wh > 0 ? wh : H;
+        bool sz = tw != lastW || th != lastH;
+        if (ix != int.MinValue && (ix != lastX || iy != lastY || sz))
+        {
+            lastX = ix; lastY = iy; lastW = tw; lastH = th; Interlocked.Increment(ref OpCount[5]);
+            Native.SetWindowPos(h, IntPtr.Zero, ix, iy, tw, th, (sz ? 0 : Native.SWP_NOSIZE) | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        }
+        else if (sz)
+        {
+            lastW = tw; lastH = th; Interlocked.Increment(ref OpCount[5]);
+            Native.SetWindowPos(h, IntPtr.Zero, 0, 0, tw, th, Native.SWP_NOMOVE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        }
+        // alpha last, so that a box is revealed where it should be (and on its own thread:
+        // SetLayeredWindowAttributes on another thread's window costs milliseconds per call)
+        int ar = Interlocked.Exchange(ref alphaReq, -1);
+        if (ar >= 0 && ar < 255 && !layered)
+        {   // translucency again after an unlayered effect
+            Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) | 0x80000);
+            layered = true; alpha = -1;
+        }
+        if (ar >= 0 && ar != alpha)
+        {
+            if (alpha == 0)
+            {
+                revealedAt = App.SongTime();
+                Latency = Latency * 0.85 + Math.Min(0.2, revealedAt - alphaReqT) * 0.15;
+            }
+            alpha = ar; Interlocked.Increment(ref OpCount[6]);
+            Native.SetLayeredWindowAttributes(h, 0, (byte)ar, 2 /*LWA_ALPHA*/);
+        }
+        if (Interlocked.Exchange(ref actReq, 0) != 0 && alpha > 0) TakeFocus(h);
+        int sc = Interlocked.Exchange(ref showReq, -1);
+        if (sc == SHOW_SLIDE)
+        {   // Windows 98 style: hidden, then slid in by AnimateWindow (needs a plain, non-layered window)
+            Native.ShowWindow(h, 0);
+            Unlayer(h);
+            Native.AnimateWindow(h, 160, 0x40000 /*AW_SLIDE*/ | 0x4 /*AW_VER_POSITIVE*/);
+            // the dialog's controls aren't always repainted after AnimateWindow
+            Native.RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, 0x1 /*INVALIDATE*/ | 0x4 /*ERASE*/ | 0x80 /*ALLCHILDREN*/ | 0x100 /*UPDATENOW*/ | 0x400 /*FRAME*/);
+        }
+        else if (sc == SHOW_FREEZE)
+        {   // stop pumping messages: after ~5 s Windows calls the box "(Not Responding)" and ghosts it
+            Unlayer(h);
+            // a dialog is only shown once its message queue first goes idle: make sure it is up before it stops
+            if (!Native.IsWindowVisible(h)) Native.ShowWindow(h, 8 /*SW_SHOWNA*/);
+            Native.RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, 0x1 | 0x4 | 0x80 | 0x100 | 0x400);
+            frozen = true;
+            while (!closing && App.SongTime() < freezeUntil) Thread.Sleep(15);
+            frozen = false;
+        }
+        else if (sc >= 0) Native.ShowWindow(h, sc);   // minimize into the taskbar / restore / maximize: DWM animates these
+    }
+
+    void Unlayer(IntPtr h)
+    {
+        if (!layered) return;
+        Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) & ~0x80000);
+        layered = false; alpha = 255;
+    }
+
+    // Activate this box (Aero draws the active box's frame and caption differently: a spotlight).
+    // Once one of our boxes is in the foreground, moving activation between our own windows is allowed;
+    // the first time, the foreground thread's input is attached for the call.
+    internal static void TakeFocus(IntPtr h)
+    {
+        IntPtr fg = Native.GetForegroundWindow();
+        if (fg == h) return;
+        uint pid = 0, ft = 0;
+        if (fg != IntPtr.Zero) ft = Native.GetWindowThreadProcessId(fg, out pid);
+        Interlocked.Increment(ref OpCount[0]);
+        if (fg == IntPtr.Zero || pid == ownPid) { Native.SetForegroundWindow(h); return; }
+        uint me = Native.GetCurrentThreadId();
+        bool att = ft != 0 && ft != me && Native.AttachThreadInput(me, ft, true);
+        Native.SetForegroundWindow(h);
+        if (att) Native.AttachThreadInput(me, ft, false);
+    }
+
+    public void Activate() { if (dead || closing) return; Interlocked.Exchange(ref actReq, 1); Wake(); }
+    public void Show(int cmd) { if (dead || closing) return; Interlocked.Exchange(ref showReq, cmd); Wake(); }
+    public void Freeze(double untilSongTime) { if (dead || closing) return; freezeUntil = untilSongTime; Interlocked.Exchange(ref showReq, SHOW_FREEZE); Wake(); }
+    // ids and texts, alternating: "1", "千本桜", "2", "キャンセル" ...
+    public void SetButtons(params string[] idText) { Interlocked.Exchange(ref btnReq, idText); Wake(); }
+    public void Press(bool down) { Interlocked.Exchange(ref pressReq, down ? 1 : 0); Wake(); }
+    // resize (0, 0: back to the box's own size); takes effect with the next Move/Work
+    public void Resize(int w, int h)
+    {
+        if (dead || closing) return;
+        if (w <= 0 || h <= 0 || (w == W && h == H)) { w = 0; h = 0; }
+        if (w == wantW && h == wantH) return;
+        wantW = w; wantH = h;
+        Wake();
+    }
+
+    public void Move(int ox, int oy)
+    {
+        if (dead || closing) return;
+        int ix = (int)(x - CW / 2) + ox, iy = (int)(y - CH / 2) + oy;
+        if (ix == wantX && iy == wantY) return;
+        wantY = iy; wantX = ix;
+        Wake();
+    }
+
+    public void SetAlpha(int a)
+    {
+        a = Math.Max(0, Math.Min(255, a));
+        if (hwnd == IntPtr.Zero || dead || closing || a == alphaWant) return;
+        alphaWant = a;
+        alphaReqT = App.SongTime();
+        Interlocked.Exchange(ref alphaReq, a);
+        Wake();
+    }
+
+    // title-bar flash on/off, done on the box's own thread (FlashWindow sends the window a message)
+    public void Flash() { SetFlash(true); }
+    public void SetFlash(bool on)
+    {
+        int v = on ? 1 : 0;
+        if (v == flashSent) return;
+        flashSent = v;
+        Interlocked.Exchange(ref flashReq, v);
+        Wake();
+    }
+
+    // swap the icon (dialog item 20, an SS_ICON static) / the message text (item 0xFFFF) from the box's own thread
+    public void SetIcon(IntPtr h)
+    {
+        if (h == IntPtr.Zero || h == iconCur) return;
+        iconCur = h;
+        Interlocked.Exchange(ref iconReq, h);
+        Wake();
+    }
+    public void SetText(string s) { Interlocked.Exchange(ref textReq, s); Wake(); }
+    public bool Ready { get { return hwnd != IntPtr.Zero && !dead && !closing; } }
+    public int AlphaWanted { get { return alphaWant; } }   // the last alpha asked for (-1: never)
+
+    public void Raise() { raiseReq = 1; Wake(); }
+    // while frozen: ask Windows to bring it forward from a helper thread, which makes it show the ghost
+    public static string LastPoke = "";
+    public void PokeGhost()
+    {
+        IntPtr h = hwnd;
+        if (h == IntPtr.Zero || !frozen) return;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                bool hung = Native.IsHungAppWindow(h);
+                bool ok = Native.SetForegroundWindow(h);
+                LastPoke = "hung=" + hung + " setfg=" + ok + " vis=" + Native.IsWindowVisible(h);
+            }
+            catch { }
+        });
+    }
+    public void SetCaption(string c) { Interlocked.Exchange(ref capReq, c); Wake(); }
+
+    public void Close()
+    {
+        if (closing) return;
+        closing = true;
+        IntPtr h = hwnd;
+        if (h != IntPtr.Zero) Native.PostMessage(h, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+
+static partial class App
+{
+    // ------------------------------------------------------------------ song data
+    const int SR = 44100;
+    const int TRANS = 0;               // song.mid is already in the original key (D minor; the final chorus moves up to E minor)
+    const double LEADIN = 1.7;         // the Windows Logon chord plays before the first note
+    const double AHEAD = 0.35;         // boxes are created this long before their note
+    static readonly double COL = 15.0 / 151.0;   // one 16th note at 151 BPM (song.mid's tempo)
+    const string EVS = "%%EVENTS%%";
+    const int NCOLS = %%NCOLS%%;
+    const int LASTCOL = %%LASTCOL%%;
+    const string ALPH = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+    static int NEV;
+    static int[] evC, evP, evD;   // column (16th), MIDI pitch, duration in 16ths
+    static char[] evR, evT;       // role L/H/B, source track p piano / v violin / k koto / z pizzicato / c cello
+
+    // ------------------------------------------------------------------ song map (bars of 16 columns, from song.mid)
+    const int BAR_STOMP = 0;      // piano 3-3-2 chord stomp, D minor (no violin)
+    const int BAR_RIFF = 4;       // main riff on violin, koto, pizzicato bass
+    const int BAR_RIFF2 = 12;     // main riff doubled by piano
+    const int BAR_VERSE = 20;     // verse 1
+    const int BAR_PRE = 28;       // pre-chorus 1 (Bb F ... build)
+    const int BAR_CHORUS = 36;    // chorus 1, 16 bars
+    const int BAR_INTER = 52;     // interlude: main riff again
+    const int BAR_VERSE2 = 60;    // verse 2
+    const int BAR_PRE2 = 68;      // pre-chorus 2
+    const int BAR_CHORUS2 = 76;   // chorus 2, 16 bars
+    const int BAR_TRANS = 92;     // repeated-note build (D D D D ... G G G G)
+    const int BAR_BRIDGE = 96;    // fast 16th arpeggios (96-107), lead-in 108-111
+    const int BAR_PRE3 = 112;     // pre-chorus 3
+    const int BAR_QUIET = 120;    // breakdown: chorus melody alone, sparse
+    const int BAR_FINAL = 128;    // final chorus, modulated up a whole step (E minor)
+    const int BAR_OUTRO = 136;    // main riff in E minor, last note in bar 151
+    const int BAR_END = 152;
+
+    // ------------------------------------------------------------------ texts
+    static readonly string[] CAPS = { "Error", "千本桜.exe", "Microsoft Windows", "Windows Explorer", "SAKURA.exe",
+        "Warning", "VOCALOID.exe", "Explorer.exe", "MIKU39.DLL", "Windows Media Player", "Senbonzakura" };
+    static readonly string[] MSGS = {
+        "This program has performed an illegal operation\nand will be shut down.",
+        "A required file, SAKURA.DLL, was not found.",
+        "Not enough memory to display 1,000 cherry blossoms.",
+        "Cannot find 'C:\\WINDOWS\\SENBON.SYS'.",
+        "The operation completed successfully.",
+        "General protection fault in KERNEL.EXE.",
+        "HATSUNE!",
+        "MIKU!",
+        "Your voice could not reach here.",
+        "Invalid page fault in module MIKU39.DLL.",
+        "Not enough windows.",
+        "Explorer.exe has stopped responding to the rhythm.",
+        "Disk full. Delete some sakura and try again.",
+        "The memory could not be \"bloomed\".",
+        "System is dangerously low on resources.",
+        "Are you sure you want to fall 1,000 times?",
+        "An unknown error has occurred.",
+        "Stack overflow in module SENBON.VXD.",
+        "Cherry blossom buffer overrun.",
+        "Windows cannot open this file: 夜桜.mid",
+        "Exit without saving?",
+        "Your petals have been successfully deleted.",
+        "Do you want to save changes to 千本桜?",
+        "千本桜 is not responding.",
+    };
+    static readonly string[] NOTE = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B" };
+    static readonly uint[] STYLES = { 0, 0, 0, 0, 1 /*OKCANCEL*/, 1, 5 /*RETRYCANCEL*/, 3 /*YESNOCANCEL*/ };
+    const int IDI_HAND = 32513, IDI_QUESTION = 32514, IDI_EXCLAMATION = 32515, IDI_ASTERISK = 32516;
+
+    // ------------------------------------------------------------------ state
+    static readonly Random rnd = new Random();
+    static readonly List<Box> boxes = new List<Box>();
+    static readonly Stopwatch clock = new Stopwatch();
+    static double clockOffset;
+    static int X0, Y0, SW, SH;   // work area
+    static double T, CC, PULSE, KICK, SNARE;
+    static int curScene = -1, prepScene = -1, evI, lastCrash = -1;
+    static double sceneT0;
+    static long zc;
+    static int errCount;
+    static double glitchUntil = -1, finaleAt = -1;
+    static Box hero1, hero2;
+    static double heroLX, heroLY;
+    static int bloomK, cascK, cascCol, spiralK, gridC, gridR;
+    static Box[] bloomSlots = new Box[30], grid;
+    static uint mainTid;
+    static bool mute, auto, debugLog, noLoad;
+    static string dumpPath;
+    // the show's scene table (start bar, scene type) is in Show.cs.in
+    static readonly int[] CRASHBARS = { 4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 96, 104, 112, 128, 132, 136, 144, 152 };
+    static readonly int[] RISERBARS = { 4, 12, 36, 52, 76, 96, 112, 128 };
+
+    // per-voice loudness envelopes (100 Hz) used to drive the visuals: kick, snare, hat, bass, harmony, melody
+    const int ENVHZ = 100;
+    static float[][] env = new float[6][];
+
+    public static double SongTime() { return clock.Elapsed.TotalSeconds + clockOffset - LEADIN; }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        try { Native.SetProcessDPIAware(); } catch { }
+        AppDomain.CurrentDomain.UnhandledException += delegate (object o, UnhandledExceptionEventArgs e)
+        {
+            try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "senbonzakura_error.txt"), e.ExceptionObject.ToString() + "\r\n"); } catch { }
+        };
+        Native.timeBeginPeriod(1);
+        double seekBar = 0;
+        foreach (string a in args)
+        {
+            string s = a.ToLowerInvariant().TrimStart('/', '-');
+            if (s == "auto") auto = true;
+            else if (s == "mute") mute = true;
+            else if (s == "log") debugLog = true;
+            else if (s == "noload") noLoad = true;
+            else if (s.StartsWith("dump=")) dumpPath = a.Substring(a.IndexOf('=') + 1);
+            else if (s.StartsWith("seek=")) double.TryParse(s.Substring(5), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out seekBar);
+        }
+        Decode();
+        Native.RECT wa = new Native.RECT();
+        Native.SystemParametersInfo(0x30 /*SPI_GETWORKAREA*/, 0, ref wa, 0);
+        X0 = wa.L; Y0 = wa.T; SW = wa.R - wa.L; SH = wa.B - wa.T;
+
+        double seekSec = seekBar > 0 ? LEADIN + seekBar * 16 * COL : 0;
+        // the opening "Loading SAKURA.exe..." dialog (skipped when seeking, for testing)
+        bool useLoader = dumpPath == null && seekBar <= 0 && !noLoad;
+        if (useLoader) StartLoader();
+        if (dumpPath == null) StartPool();   // build the hidden boxes while the song renders
+        byte[] wav = RenderSong(seekSec);
+        if (dumpPath != null) { File.WriteAllBytes(dumpPath, wav); return 0; }
+        clockOffset = seekSec;
+        while (evI < NEV && evC[evI] < seekBar * 16) evI++;
+
+        mainTid = Native.GetCurrentThreadId();
+        Native.RegisterHotKey(IntPtr.Zero, 1, 0x4000 /*MOD_NOREPEAT*/, 0x1B /*VK_ESCAPE*/);
+        Thread anim = new Thread(delegate ()
+        {
+            try { Animate(wav, useLoader); }
+            catch (Exception ex)
+            {
+                try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "senbonzakura_error.txt"), ex.ToString() + "\r\n"); } catch { }
+                Native.PostThreadMessage(mainTid, Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            }
+        });
+        anim.IsBackground = true;
+        if (useLoader) anim.SetApartmentState(ApartmentState.STA);
+        anim.Start();
+        Native.MSG m;
+        string why = "quit";
+        while (Native.GetMessage(out m, IntPtr.Zero, 0, 0) > 0)
+        {
+            if (m.message == Native.WM_HOTKEY) { why = "esc"; break; }
+        }
+        if (debugLog) try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "senbonzakura_error.txt"), "exit: " + why + " at T=" + T + "\r\n"); } catch { }
+        Native.UnregisterHotKey(IntPtr.Zero, 1);
+        Environment.Exit(0);
+        return 0;
+    }
+
+    static void Decode()
+    {
+        NEV = EVS.Length / 6;
+        evC = new int[NEV]; evP = new int[NEV]; evD = new int[NEV]; evR = new char[NEV]; evT = new char[NEV];
+        for (int i = 0; i < NEV; i++)
+        {
+            int o = i * 6;
+            evC[i] = ALPH.IndexOf(EVS[o]) * 64 + ALPH.IndexOf(EVS[o + 1]);
+            evP[i] = ALPH.IndexOf(EVS[o + 2]) + 32;
+            evR[i] = EVS[o + 3];
+            evD[i] = ALPH.IndexOf(EVS[o + 4]);
+            evT[i] = EVS[o + 5];
+        }
+    }
+
+    static string NoteName(int midi) { return NOTE[midi % 12] + (midi / 12 - 1); }
+
+}
